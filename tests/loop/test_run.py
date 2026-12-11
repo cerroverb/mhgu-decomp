@@ -10,6 +10,7 @@ write, gate, log, bank, move — without clang, Ghidra, or a model. Run with::
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import struct
@@ -50,6 +51,7 @@ from run import (
     has_guarded_return,
     has_mask_for_address,
     has_nonstack_block_move,
+    load_addr_file,
     parse_reference_instructions,
     process,
     bank_seeds,
@@ -546,33 +548,52 @@ class PromptFingerprintTests(unittest.TestCase):
 
 
 class _FakeModel:
-    """Stands in for the HTTP client: returns a fixed candidate."""
+    """Stands in for the HTTP client: returns a fixed candidate.
+
+    Carries the same client-side attributes ``run`` fingerprints (endpoint, requested
+    model name, decoding parameters, pricing) so the record fields can be asserted.
+    """
 
     def __init__(self, text='extern "C" int func_601a72e4() { return 0; }',
-                 finish_reason=""):
+                 finish_reason="", *, model="fake-model", endpoint="http://fake.local:1/v1",
+                 temperature=None, max_tokens=None, seed=None, reasoning_effort=None,
+                 pricing=None, system_fingerprint=""):
         self.text = text
         self.finish_reason = finish_reason
+        self.model = model
+        self.endpoint = endpoint
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.seed = seed
+        self.reasoning_effort = reasoning_effort
+        self.pricing = pricing
+        self.system_fingerprint = system_fingerprint
 
     def complete(self, prompt, *, system=None):
         return Namespace(text=self.text, model="fake", prompt_tokens=1,
                          completion_tokens=2, latency_s=0.0,
                          finish_reason=self.finish_reason, reasoning="",
-                         reasoning_tokens=None)
+                         reasoning_tokens=None,
+                         system_fingerprint=self.system_fingerprint)
 
 
-def fake_gate(rc: int, status: str, diff_count: int, cand_len: int, diff_words=None):
+def fake_gate(rc: int, status: str, diff_count: int, cand_len: int, diff_words=None,
+              gate_version="bytegate/test", disasm=None):
     """A ``run_subprocess`` stand-in that writes the gate's ``--report`` file."""
     def _run(argv):
         report = None
         if "--report" in argv:
             report = Path(argv[argv.index("--report") + 1])
             report.parent.mkdir(parents=True, exist_ok=True)
-            report.write_text(json.dumps({
+            payload = {
                 "module": "main", "addr": "601a72e4", "name": "func_601a72e4",
                 "ok": rc == 0, "status": status, "body": 60, "partition": 1368,
                 "cand_len": cand_len, "ref_len": 60, "diff_count": diff_count,
                 "first_diff": 0 if diff_count else None, "diff_words": diff_words or [],
-                "has_reloc": False}))
+                "has_reloc": False, "gate_version": gate_version}
+            if disasm is not None:
+                payload["disasm"] = disasm
+            report.write_text(json.dumps(payload))
         return rc, f">>> {status.upper()}"
     return _run
 
@@ -660,7 +681,17 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(outcome, "match")
         self.assertTrue(self.draft.exists())
         self.assertEqual(self.log()[0]["outcome"], "match")
+        self.assertNotIn("disasm", self.log()[0])   # only non-match reports carry the decode
         self.assertIsNone(self.bank_best())
+
+    def test_mismatch_records_the_decoded_block_for_feedback(self):
+        decoded = {"available": True,
+                   "sites": {"0": {"got": "addcc r0, r0, #1", "want": "addls r0, r0, #1"}}}
+        with mock.patch("run.run_subprocess",
+                        new=fake_gate(1, "mismatch", 3, 58, disasm=decoded)):
+            outcome = process(entry(), [entry()], self.lay, self.args, _FakeModel())
+        self.assertEqual(outcome, "mismatch")
+        self.assertEqual(self.log()[0]["disasm"], decoded)
 
     def test_mismatch_removes_draft_logs_and_banks_closeness(self):
         with mock.patch("run.run_subprocess", new=fake_gate(1, "mismatch", 3, 58)):
@@ -731,6 +762,59 @@ class ProcessTests(unittest.TestCase):
             process(entry(), [entry()], self.lay, self.args, _FakeModel())
         self.assertNotIn("feedback_used", self.log()[0])
 
+    def test_attempt_records_the_experiment_fingerprint(self):
+        # Everything a benchmark needs to reproduce or compare this attempt, straight from
+        # the record: who answered, how it was asked, what judged it, what it cost.
+        model = _FakeModel(temperature=0.2, seed=7, max_tokens=12000,
+                           pricing={"input_per_mtok": 2.0, "output_per_mtok": 10.0},
+                           system_fingerprint="fp_test123")
+        with mock.patch("run.run_subprocess", new=fake_gate(1, "mismatch", 3, 58)):
+            process(entry(), [entry()], self.lay, self.args, model)
+        record = self.log()[0]
+        self.assertEqual(record["kind"], "plain")
+        self.assertEqual(record["provider"], "http://fake.local:1/v1")
+        self.assertEqual(record["requested_model"], "fake-model")
+        self.assertEqual(record["model"], "fake")            # the server-reported name
+        self.assertEqual(record["system_fingerprint"], "fp_test123")
+        self.assertEqual(record["decoding"], {"temperature": 0.2, "seed": 7,
+                                              "max_tokens": 12000})
+        self.assertIsNone(record["finish_reason"])          # the fake server reports none
+        # 1 prompt tok @ $2/M + 2 completion tok @ $10/M
+        self.assertAlmostEqual(record["cost_usd"], 22.0 / 1_000_000)
+        self.assertEqual(record["bundle_sha256"],
+                         prompt_fingerprint("# bundle: func_601a72e4\n"))
+        want_tc = hashlib.sha256(b'{"clang": "clang"}').hexdigest()[:16]
+        self.assertEqual(record["toolchain_sha256"], want_tc)
+        self.assertEqual(record["gate_version"], "bytegate/test")
+
+    def test_no_cost_is_recorded_without_a_pricing_table(self):
+        with mock.patch("run.run_subprocess", new=fake_gate(1, "mismatch", 3, 58)):
+            process(entry(), [entry()], self.lay, self.args, _FakeModel())
+        self.assertNotIn("cost_usd", self.log()[0])
+
+    def test_retry_records_kind_retry(self):
+        words = [{"offset": 0, "got": "5c1080e5", "want": "170a80ed"}]
+        fb = Feedback("mismatch", status="mismatch", diff_count=3, diff_words=words)
+        with mock.patch("run.run_subprocess", new=fake_gate(1, "mismatch", 3, 58)):
+            process(entry(), [entry()], self.lay, self.args, _FakeModel(), feedback=fb)
+        self.assertEqual(self.log()[0]["kind"], "retry")
+
+    def test_template_attempt_records_no_model_fingerprint(self):
+        # A template hit makes no model call and builds no bundle: the model-side fields
+        # stay absent, while the toolchain/gate identity of the judging rule is recorded.
+        self.args.body = 4
+        with mock.patch("run.run_subprocess", new=fake_gate(0, "match", 0, 4)):
+            outcome = process(entry(), [entry()], self.lay, self.args, None,
+                              raw_text=self._template_text())
+        self.assertEqual(outcome, "match")
+        record = self.log()[0]
+        self.assertEqual(record["kind"], "plain")
+        self.assertEqual(record["model"], "template")
+        for field in ("provider", "requested_model", "decoding", "finish_reason"):
+            self.assertNotIn(field, record)
+        self.assertIsNone(record["bundle_sha256"])
+        self.assertEqual(record["gate_version"], "bytegate/test")
+
 
 class RepairPromptTests(unittest.TestCase):
     """Repair mode's prompt: the usual task plus a minimal-edit instruction and the
@@ -770,13 +854,21 @@ class _SeqModel:
     def __init__(self, replies: list[str]):
         self.replies = list(replies)
         self.prompts: list[str] = []
+        # Client-side attributes the record fingerprints (as the real HttpModel has).
+        self.model = "fake-model"
+        self.endpoint = "http://fake.local:1/v1"
+        self.temperature = None
+        self.max_tokens = None
+        self.seed = None
+        self.reasoning_effort = None
+        self.pricing = None
 
     def complete(self, prompt, *, system=None):
         self.prompts.append(prompt)
         text = self.replies.pop(0) if self.replies else ""
         return Namespace(text=text, model="fake", prompt_tokens=1, completion_tokens=2,
                          latency_s=0.0, finish_reason="stop", reasoning="",
-                         reasoning_tokens=None)
+                         reasoning_tokens=None, system_fingerprint="")
 
 
 def fake_gate_seq(verdicts):
@@ -792,7 +884,7 @@ def fake_gate_seq(verdicts):
             "ok": rc == 0, "status": status, "body": 60, "partition": 1368,
             "cand_len": cand_len, "ref_len": 60, "diff_count": diff_count,
             "first_diff": 0 if diff_count else None, "diff_words": [],
-            "has_reloc": False}))
+            "has_reloc": False, "gate_version": "bytegate/test"}))
         return rc, f">>> {status.upper()}"
 
     return _run
@@ -842,6 +934,24 @@ class ProcessRepairTests(unittest.TestCase):
         self.assertEqual(self.draft.read_text(), "SEED")
         self.assertEqual(self.log()[0]["source"], "repair")
         self.assertIsNone(self.bank_best())
+
+    def test_repair_records_carry_the_fingerprint(self):
+        # Even the seed's gate round (no model call yet) is a recorded attempt: kind and
+        # judging identity are known, the model-side usage fields are not.
+        model = _SeqModel([])
+        with mock.patch("run.run_subprocess", new=fake_gate_seq([(0, "match", 0, 60)])):
+            process_repair(entry(), [entry()], self.lay, self.args, model)
+        record = self.log()[0]
+        self.assertEqual(record["kind"], "repair")
+        self.assertEqual(record["repair_seed"], 7)
+        self.assertEqual(record["gate_version"], "bytegate/test")
+        self.assertEqual(record["bundle_sha256"],
+                         prompt_fingerprint("# bundle: func_601a72e4\n"))
+        want_tc = hashlib.sha256(b'{"clang": "clang"}').hexdigest()[:16]
+        self.assertEqual(record["toolchain_sha256"], want_tc)
+        self.assertEqual(record["model"], "seed")           # gated before any model call
+        self.assertIsNone(record["finish_reason"])
+        self.assertNotIn("cost_usd", record)
 
     def test_a_closing_round_banks_the_match_and_keeps_it_in_src(self):
         model = _SeqModel(["MID", "WIN"])
@@ -1154,6 +1264,112 @@ class FeedbackFromRecordTests(unittest.TestCase):
         self.assertEqual(fb.compile_error, "error: boom")
         self.assertIsNone(fb.candidate)
 
+    def test_mismatch_carries_the_decoded_block(self):
+        # plan 3.1: the gate report's disasm block rides the record into the feedback.
+        decoded = {"available": True, "sites": {}}
+        rec = {"outcome": "mismatch", "gate_status": "mismatch", "diff_count": 3,
+               "diff_words": [], "disasm": decoded}
+        fb = feedback_from_record(rec, self.root)
+        self.assertEqual(fb.disasm, decoded)
+
+    def test_records_without_a_decoded_block_stay_legacy(self):
+        rec = {"outcome": "mismatch", "gate_status": "mismatch", "diff_count": 3,
+               "diff_words": []}
+        self.assertIsNone(feedback_from_record(rec, self.root).disasm)
+
+
+DISASM_BLOCK = {
+    "available": True,
+    "tool": "fake objdump",
+    "sites": {"0": {"got": "addcc r0, r0, #1", "want": "addls r0, r0, #1"}},
+    "cand": {"insns": 15, "cond_br": 2, "br": 1, "calls": 0, "pool_loads": 1,
+             "branches": ["+0x10  beq 0x20", "+0x14  b 0x30"], "pool_words": 0},
+    "ref": {"insns": 14, "cond_br": 3, "br": 1, "calls": 0, "pool_loads": 1,
+            "branches": ["+0x10  beq 0x1c", "+0x18  bgt 0x28", "+0x24  ble 0x34"],
+            "pool_words": 0},
+}
+
+
+class AlignedFeedbackTests(unittest.TestCase):
+    """The plan-3.1 variant: decoded site pairs and a body-structure comparison."""
+
+    BUNDLE = ("## disassembly\n\n"
+              "    601a72e4  5c1080e5  str r1, [r0, #92]\n"
+              "    601a72e8  1eff2fe1  bx lr\n")
+
+    def fb(self, **kw):
+        base = {"outcome": "mismatch", "status": "mismatch", "diff_count": 4,
+                "diff_words": [{"offset": 0, "got": "0100a031", "want": "0100a091"}],
+                "disasm": DISASM_BLOCK}
+        base.update(kw)
+        return Feedback(**base)
+
+    def test_control_rendering_ignores_the_decode_block(self):
+        # Without the flag the legacy hex-only rows render, unchanged.
+        out = feedback_section(entry(), self.BUNDLE, self.fb())
+        self.assertIn("got 0100a031  want 0100a091", out)
+        self.assertIn("original: str r1, [r0, #92]", out)
+        self.assertNotIn("yours:", out)
+        self.assertNotIn("Body structure", out)
+
+    def test_aligned_rendering_pairs_the_decoded_instructions(self):
+        out = feedback_section(entry(), self.BUNDLE, self.fb(), aligned=True)
+        self.assertIn("yours:    addcc r0, r0, #1\t(0100a031)", out)
+        self.assertIn("original: addls r0, r0, #1\t(0100a091)", out)
+        self.assertIn("hint: condition code differs", out)
+        self.assertNotIn("got 0100a031  want 0100a091", out)
+
+    def test_a_site_missing_from_the_decode_falls_back_per_line(self):
+        fb = self.fb(diff_words=[{"offset": 4, "got": "0100a031", "want": "0100a091"}])
+        out = feedback_section(entry(), self.BUNDLE, fb, aligned=True)
+        self.assertIn("+0x4  got 0100a031  want 0100a091", out)
+        self.assertNotIn("yours:", out)
+
+    def test_an_unavailable_decode_falls_back_to_legacy_rows(self):
+        fb = self.fb(disasm={"available": False, "reason": "no tool"})
+        out = feedback_section(entry(), self.BUNDLE, fb, aligned=True)
+        self.assertIn("got 0100a031  want 0100a091", out)
+
+    def test_body_length_gets_the_structure_comparison(self):
+        fb = self.fb(status="body-length", diff_count=0, diff_words=[],
+                     compiled_body=20, expected_body=16)
+        out = feedback_section(entry(), self.BUNDLE, fb, aligned=True)
+        self.assertIn("Body structure", out)
+        self.assertIn("original: 14 insns / 3 cond branches / 1 b / 0 calls / 1 pool loads",
+                      out)
+        self.assertIn("yours:    15 insns / 2 cond branches / 1 b / 0 calls / 1 pool loads",
+                      out)
+        # branch counts differ -> both branch lists are shown
+        self.assertIn("beq 0x1c", out)
+        self.assertIn("beq 0x20", out)
+
+    def test_body_length_control_has_no_structure_note(self):
+        fb = self.fb(status="body-length", diff_count=0, diff_words=[],
+                     compiled_body=20, expected_body=16)
+        out = feedback_section(entry(), self.BUNDLE, fb)
+        self.assertNotIn("Body structure", out)
+
+    def test_the_compile_error_path_is_unaffected(self):
+        fb = Feedback("error", compile_error="x.cpp:1: error: boom", disasm=DISASM_BLOCK)
+        out = feedback_section(entry(), self.BUNDLE, fb, aligned=True)
+        self.assertIn("did not compile", out)
+        self.assertNotIn("yours:", out)
+
+    def test_build_prompt_threads_the_flag(self):
+        on = build_prompt(entry(), self.BUNDLE, self.fb(), aligned=True)
+        self.assertIn("yours:    addcc r0, r0, #1", on)
+        off = build_prompt(entry(), self.BUNDLE, self.fb())
+        self.assertNotIn("yours:", off)
+
+    def test_repair_prompt_renders_aligned(self):
+        report = {"status": "mismatch", "diff_count": 4,
+                  "diff_words": [{"offset": 0, "got": "0100a031", "want": "0100a091"}],
+                  "disasm": DISASM_BLOCK}
+        out = repair_prompt(entry(), self.BUNDLE, "int f(void) { return 1; }", report,
+                            aligned=True)
+        self.assertIn("yours:    addcc r0, r0, #1", out)
+        self.assertIn("int f(void) { return 1; }", out)
+
 
 class BuildPromptFeedbackTests(unittest.TestCase):
     def test_no_feedback_leaves_the_prompt_unchanged(self):
@@ -1307,6 +1523,123 @@ class AttemptEntryCompileBudgetTests(unittest.TestCase):
         outcome, used = attempt_entry(entry(), [], self.lay, args, None, one=one)
         self.assertEqual((outcome, used), ("error", 4))
         self.assertEqual(len(calls), 4)
+
+
+class LoadAddrFileTests(unittest.TestCase):
+    def test_accepts_bare_and_qualified_addresses(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "addrs"
+            path.write_text("# a comment\n60000000\n0X60000004\nmain/60000008\n\n")
+            self.assertEqual(load_addr_file(path),
+                             {"60000000", "60000004", "main/60000008"})
+
+    def test_an_empty_file_is_an_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "addrs"
+            path.write_text("# nothing\n")
+            with self.assertRaises(ValueError):
+                load_addr_file(path)
+
+
+class SelectNextOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.lay = layout(Path(self.tmp.name) / "src")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_only_keeps_listed_entries(self):
+        entries = [entry("60000000"), entry("60000004"), entry("60000008")]
+        nxt = select_next(entries, self.lay, skip_existing=True, done=set(),
+                          only={"60000008"})
+        self.assertEqual(nxt["addr"], "60000008")
+
+    def test_only_accepts_the_module_qualified_form(self):
+        entries = [entry("60000000"), entry("60000004")]
+        nxt = select_next(entries, self.lay, skip_existing=True, done=set(),
+                          only={"main/60000004"})
+        self.assertEqual(nxt["addr"], "60000004")
+
+    def test_only_exhausts_to_none(self):
+        entries = [entry("60000000")]
+        self.assertIsNone(select_next(entries, self.lay, skip_existing=True, done=set(),
+                                      only={"ffffff00"}))
+
+
+class AttemptEntryBudgetTests(unittest.TestCase):
+    """The experiment budgets (--budget-*): accounted from fresh attempt records."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.lay = layout(root / "src", work=root / "work")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _one_appending(self, outcome="mismatch", tokens=4, cost=None):
+        def one(*_):
+            rec = {"module": "main", "addr": "601a72e4", "outcome": outcome,
+                   "gate_rc": 0, "prompt_tokens": tokens, "completion_tokens": 0,
+                   "reasoning_tokens": 0, "latency_s": 0.1}
+            if cost is not None:
+                rec["cost_usd"] = cost
+            attempts.append(attempt_store(self.lay), rec, candidate_text="int f() {}")
+            return outcome
+        return one
+
+    def test_the_attempt_budget_stops_the_loop(self):
+        args = Namespace(attempts=9, compile_attempts=2, budget_attempts=3)
+        outcome, used = attempt_entry(entry(), [], self.lay, args, None,
+                                      one=self._one_appending())
+        self.assertEqual((outcome, used), ("mismatch", 3))
+
+    def test_the_token_budget_is_accounted_from_records(self):
+        args = Namespace(attempts=9, compile_attempts=2, budget_tokens=8)
+        outcome, used = attempt_entry(entry(), [], self.lay, args, None,
+                                      one=self._one_appending(tokens=4))
+        # 4 then 8 tokens: a single attempt may overshoot, the next loop stops.
+        self.assertEqual((outcome, used), ("mismatch", 2))
+
+    def test_the_cost_budget_is_accounted_from_records(self):
+        args = Namespace(attempts=9, compile_attempts=2, budget_cost=0.01)
+        outcome, used = attempt_entry(entry(), [], self.lay, args, None,
+                                      one=self._one_appending(cost=0.004))
+        self.assertEqual((outcome, used), ("mismatch", 3))
+
+    def test_a_match_still_stops_before_the_budget(self):
+        args = Namespace(attempts=9, compile_attempts=2, budget_attempts=100)
+        outcome, used = attempt_entry(entry(), [], self.lay, args, None,
+                                      one=self._one_appending(outcome="match"))
+        self.assertEqual((outcome, used), ("match", 1))
+
+    def test_attempts_without_records_only_count_against_the_attempt_budget(self):
+        # A transport error appends no record: it cannot draw the token/cost budgets.
+        def one(*_):
+            raise model.ModelError("boom")
+        args = Namespace(attempts=9, compile_attempts=9, budget_tokens=1)
+        outcome, used = attempt_entry(entry(), [], self.lay, args, None, one=one)
+        self.assertEqual((outcome, used), ("error", 9))
+
+
+class ExperimentGuardTests(unittest.TestCase):
+    def test_experiment_requires_an_explicit_budget(self):
+        import run
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "no-such-ledger.tsv")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                # No budget named -> the guard rejects the run before touching the layout.
+                self.assertEqual(
+                    run.main(["--experiment", "control", "--ledger", missing]), 2)
+            self.assertIn("requires an explicit budget", err.getvalue())
+            with contextlib.redirect_stderr(err := io.StringIO()):
+                # A budget named -> the guard passes; the scratch ledger then fails closed.
+                self.assertEqual(
+                    run.main(["--experiment", "control", "--budget-attempts", "5",
+                              "--ledger", missing]), 2)
+            self.assertIn("missing ledger", err.getvalue())
 
 
 if __name__ == "__main__":

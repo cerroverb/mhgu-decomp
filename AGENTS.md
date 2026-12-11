@@ -294,6 +294,14 @@ consequences:
 - **Never compute a match rate from the log.** It reports stale failures and
   understates the result (log: 9,363 attempts / 2,238 matches on "plain" entries;
   ledger: 2,311 of 3,530 such entries matched).
+- **New records carry an experiment fingerprint (plan step 1.3).** Since 2026-11 each
+  attempt logs `kind` (`plain`/`retry`/`repair`) and its `parent`, the provider /
+  requested / server-reported model names and `system_fingerprint`, the `decoding`
+  parameters, `prompt_sha256` + `bundle_sha256` (the retrieval output), the toolchain
+  profile hash and the gate's `gate_version` (`bytegate.GATE_VERSION`, bumped with
+  `nearmiss.METRIC`), plus latency, token counts, `finish_reason`, and `cost_usd` when a
+  `pricing` table is configured in `config/model.json`. Records written before this lack
+  the fields — absent means "not recorded", never "not applied".
 - **A stored candidate may already match.** `tools/ledger/regate_candidates.py`
   recompiles the blobs under `baserom/work/attempts/main/<addr>/<id>.cpp` with the
   *current* pin and gate — free, no model calls; on the "plain" backlog it converted
@@ -326,6 +334,51 @@ to be told which instructions are wrong. `--repair` seeds the loop from the entr
 `--repair` without `--entry` selects from the bank closest-first with the divergence
 cap set to the repair budget; `--repair-rounds` (default 4) caps edits per entry. It is
 a *conversion* mechanism for the near-miss band, not a substitute for a fresh pass.
+
+### Benchmark experiments (plan Batch 2)
+
+The fixed evaluation set and the report are the only sanctioned way to compare runs —
+never compare match rates derived from the raw attempt log (above).
+
+1. **Create/inspect the benchmark** (git-ignored under `baserom/work/benchmark/`):
+   `python3 tools/loop/benchmark.py create --name v1 --total 400`, then `show` (digest
+   integrity + input freshness: a stale toolchain/gate/pin is flagged before use) and
+   `addrs --name v1 --split dev > dev.txt`.
+2. **Free conversions first**: `python3 tools/ledger/regate_candidates.py --addr-file
+   dev.txt --update`, then templates fire automatically inside `process()` before any
+   model call.
+3. **Run a variant**: `python3 tools/loop/run.py --entries-file dev.txt --experiment
+   <name> --budget-attempts N` (a budget is required; token/cost budgets also exist).
+   The run stamps every record with the experiment name and the 1.3 fingerprint.
+4. **Report/compare**: `python3 tools/loop/experiment.py --name v1 --variant <name>`
+   (unique matches by entry, compile failures, exact-length near misses, repairs,
+   time/tokens/cost, cohort + dev/holdout breakdowns) or `--compare a,b` (matched-set
+   attribution by earliest matching attempt id). Ledger matches with no variant record
+   count as *outside the experiment* — re-gate/template wins are never credited to the
+   variant. A mixture of toolchain/gate/provider identities under one variant name is
+   flagged; the control variant is the current pin + gate, changed one variable at a time.
+
+### Aligned feedback (plan 3.1, `--aligned-feedback`)
+
+The gate's non-match `--report` carries a decoded `disasm` block (best-effort; the verdict
+never depends on it): each diff site as an aligned got/want instruction pair and a per-side
+body structure (insns / cond branches / b / calls / pool loads + capped branch list, pool
+words excluded via their PC-relative load targets). `run.py --aligned-feedback` renders
+retry/repair feedback from it — YOURS vs ORIGINAL pairs with the existing divergence hints,
+plus a structure comparison on `body-length` verdicts; without the flag the legacy hex rows
+render unchanged (the A/B control).
+
+- **Decoder pin:** devkitARM `arm-none-eabi-objdump` (binutils 2.42), raw-binary mode with
+  `-M reg-names-std`. It decodes the ARMv8-A FP/NEON encodings in this image; the pinned
+  `llvm-objdump` **cannot** be used (byte-shifted ARM streams — same caveat as reading
+  code), and Ubuntu's host objdump has no ARM target. Missing tool → `{"available": false}`
+  → legacy rendering.
+- **A/B procedure** (same discipline as Batch 2): `benchmark.py addrs --name <bench>
+  --split dev > dev.txt`; control run `run.py --entries-file dev.txt --experiment 31-control
+  --budget-attempts N [--repair …]`; treatment run identical + `--aligned-feedback` as
+  `31-aligned`; `experiment.py --name <bench> --compare 31-control,31-aligned` for
+  conversion/cost attribution. Hold out the holdout split for the final evaluation. One
+  prompt variable changes per variant; `--seed` is recorded on the records.
 
 ### The inline-assembly rule (enforced)
 
