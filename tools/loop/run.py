@@ -26,6 +26,15 @@ the draft is moved out of ``src/`` so it holds matched code only — never disca
 (``AGENTS.md``): every attempt is appended to the parent-linked log (``attempts.py``), and the
 strictly-improving near-miss bank (``nearmiss.py``, under the eval pin) keeps the closest so far.
 
+Every new attempt record carries an **experiment fingerprint** alongside the outcome (plan
+step 1.3): the attempt ``kind`` (``plain``/``retry``/``repair``) and its ``parent``, the
+provider/requested/server-reported model names and the server revision fingerprint, the exact
+decoding parameters, hashes of the rendered prompt and of the retrieval (bundle) text, the
+toolchain profile hash and the gate's comparison-rule version, plus latency, token counts,
+finish reason, and ``cost_usd`` when a pricing table is configured. The fields record what
+this attempt actually used, so a benchmark result can be reproduced or compared from the log
+alone; records written before the fingerprint existed simply lack the fields.
+
 Usage::
 
     python3 tools/loop/run.py                         # one entry (next pending, easiest first)
@@ -289,6 +298,8 @@ class Feedback:
     Built from the attempt log (:func:`feedback_from_record`), so it reflects what the gate
     actually said, never a re-derivation. ``candidate`` is the previous translation unit (for
     the model to edit); ``diff_words``/``compile_error`` are the actionable divergence.
+    ``disasm`` is the report's decoded block (plan 3.1): diff sites decoded to instructions
+    plus per-side body structure, enabling the aligned rendering.
     """
 
     outcome: str
@@ -299,6 +310,7 @@ class Feedback:
     compile_error: str | None = None
     compiled_body: int | None = None
     expected_body: int | None = None
+    disasm: dict | None = None
 
 
 def parse_reference_instructions(bundle_text: str, base_addr: str) -> dict[int, str]:
@@ -387,13 +399,63 @@ def describe_word_diff(got: str, want: str) -> str:
     return ""
 
 
+def _aligned_site_rows(diff_words: list, disasm_block: dict) -> list[str]:
+    """One aligned YOURS-vs-ORIGINAL block per diff site (decoded mnemonics beside the hex).
+
+    A site the decoder could not produce falls back to the legacy single line for that site
+    alone.
+    """
+    sites = disasm_block.get("sites") or {}
+    rows = []
+    for w in diff_words:
+        site = sites.get(str(w["offset"]))
+        hint = describe_word_diff(w["got"], w["want"])
+        if site and (site.get("got") or site.get("want")):
+            rows.append(f"    +0x{w['offset']:x}\n"
+                        f"      yours:    {site.get('got') or '<undecodable>'}"
+                        f"\t({w['got']})\n"
+                        f"      original: {site.get('want') or '<undecodable>'}"
+                        f"\t({w['want']})"
+                        + (f"\n      hint: {hint}" if hint else ""))
+        else:
+            rows.append(f"    +0x{w['offset']:x}  got {w['got']}  want {w['want']}"
+                        + (f"   <- {hint}" if hint else ""))
+    return rows
+
+
+def _structure_note(disasm_block: dict) -> str:
+    """The compact body-structure comparison for a ``body-length`` verdict (plan 3.1).
+
+    Counts only — plus the branch lists when the branch counts differ — so a surplus
+    instruction or a different control-flow shape is visible without pasting either body.
+    """
+    def fmt(s: dict) -> str:
+        return (f"{s['insns']} insns / {s['cond_br']} cond branches / {s['br']} b / "
+                f"{s['calls']} calls / {s['pool_loads']} pool loads")
+    cand_s, ref_s = disasm_block["cand"], disasm_block["ref"]
+    note = ("Body structure (instructions / conditional branches / unconditional b / "
+            "calls / literal-pool loads):\n"
+            f"  original: {fmt(ref_s)}\n  yours:    {fmt(cand_s)}")
+    if ref_s["cond_br"] != cand_s["cond_br"] or ref_s["br"] != cand_s["br"]:
+        note += ("\nbranches:\n  original: " + "; ".join(ref_s["branches"])
+                 + "\n  yours:    " + "; ".join(cand_s["branches"]))
+    return note
+
+
 def feedback_section(entry: dict, bundle_text: str,
-                     feedback: "Feedback | None", repair_pass: bool = False) -> str:
+                     feedback: "Feedback | None", repair_pass: bool = False,
+                     aligned: bool = False) -> str:
     """Render the retry guidance appended to the prompt; empty when there is no feedback.
 
     A mismatch names the exact instructions that differ (offset, candidate bytes, reference
     bytes, and the reference mnemonic when the bundle carries it); a compile error quotes the
-    compiler. The previous translation unit is included so the model edits rather than regenerates.
+    compiler. The previous translation unit is included so the model edits rather than
+    regenerates.
+
+    With ``aligned`` (the plan-3.1 variant) a decoded block on the feedback turns each diff
+    site into an aligned YOURS-vs-ORIGINAL instruction pair and adds a body-structure
+    comparison for ``body-length`` verdicts; without it (the A/B control) the legacy
+    hex-only rows render unchanged.
 
     ``repair_pass`` appends the repair-mode instruction (a minimal edit, or ``UNREACHABLE`` for
     a register-allocation-only difference) *after* the previous translation unit, so it is the
@@ -401,6 +463,8 @@ def feedback_section(entry: dict, bundle_text: str,
     """
     if feedback is None:
         return ""
+    use_aligned = aligned and feedback.disasm is not None \
+        and bool(feedback.disasm.get("available"))
     if feedback.compile_error:
         body = (
             "## Previous attempt did not compile\n\n"
@@ -408,14 +472,17 @@ def feedback_section(entry: dict, bundle_text: str,
             "```\n" + feedback.compile_error.strip()[-1200:] + "\n```\n\n"
             "Return a corrected translation unit that compiles.")
     else:
-        ref = parse_reference_instructions(bundle_text, entry["addr"])
-        rows = []
-        for w in feedback.diff_words:
-            insn = ref.get(w["offset"])
-            hint = describe_word_diff(w["got"], w["want"])
-            rows.append(f"    +0x{w['offset']:x}  got {w['got']}  want {w['want']}"
-                        + (f"   ; original: {insn}" if insn else "")
-                        + (f"   <- {hint}" if hint else ""))
+        if use_aligned:
+            rows = _aligned_site_rows(feedback.diff_words, feedback.disasm)
+        else:
+            ref = parse_reference_instructions(bundle_text, entry["addr"])
+            rows = []
+            for w in feedback.diff_words:
+                insn = ref.get(w["offset"])
+                hint = describe_word_diff(w["got"], w["want"])
+                rows.append(f"    +0x{w['offset']:x}  got {w['got']}  want {w['want']}"
+                            + (f"   ; original: {insn}" if insn else "")
+                            + (f"   <- {hint}" if hint else ""))
         if not rows:
             rows.append(f"    (compiled body {feedback.status}; see the disassembly above)")
         size_note = ""
@@ -434,6 +501,8 @@ def feedback_section(entry: dict, bundle_text: str,
                              f"original body is {feedback.expected_body} B — "
                              f"{-delta} BYTE(S) TOO SHORT; the compiler collapsed an operation "
                              "you wrote as several steps.\n\n")
+            if use_aligned:
+                size_note += _structure_note(feedback.disasm) + "\n\n"
         body = (
             size_note
             + "## Previous attempt did not match\n\n"
@@ -476,7 +545,8 @@ def feedback_from_record(record: dict | None, store_dir: Path) -> Feedback | Non
     return Feedback("mismatch", status=record.get("gate_status"),
                     diff_count=record.get("diff_count"),
                     diff_words=record.get("diff_words") or [], candidate=candidate,
-                    compiled_body=compiled, expected_body=expected)
+                    compiled_body=compiled, expected_body=expected,
+                    disasm=record.get("disasm"))
 
 
 _BODY_SIZES = re.compile(r"compiled (\d+) B, original (\d+) B")
@@ -552,7 +622,7 @@ def group_is_single(entries: list[dict], module: str, group: str) -> bool:
 
 
 def build_prompt(entry: dict, bundle_text: str, feedback: "Feedback | None" = None,
-                 repair_pass: bool = False) -> str:
+                 repair_pass: bool = False, aligned: bool = False) -> str:
     """The user prompt: the required symbol plus the whole context bundle.
 
     The instructions are load-bearing: an early pilot had the model reproduce the disassembly
@@ -620,18 +690,19 @@ def build_prompt(entry: dict, bundle_text: str, feedback: "Feedback | None" = No
         f"{symbol}\n"
         f"Reply with the translation unit only — no prose, no Markdown fences.\n\n"
         f"{bundle_text}\n"
-        f"{feedback_section(entry, bundle_text, feedback, repair_pass)}"
+        f"{feedback_section(entry, bundle_text, feedback, repair_pass, aligned)}"
     )
 
 
 def repair_prompt(entry: dict, bundle_text: str, source: str, report: dict | None,
-                  gate_output: str = "") -> str:
+                  gate_output: str = "", aligned: bool = False) -> str:
     """The repair-mode prompt for the current best candidate.
 
     It is the ordinary task prompt plus a :class:`Feedback` describing this candidate's
     divergence — which reuses the tested diff rows, the reference mnemonics and the
-    ``describe_word_diff`` hints — plus the repair instruction. ``report`` is ``None`` when the
-    candidate did not compile; the compiler's message is then the feedback instead.
+    ``describe_word_diff`` hints — plus the repair instruction. ``report`` is ``None`` when
+    the candidate did not compile; the compiler's message is then the feedback instead.
+    ``aligned`` selects the plan-3.1 decoded rendering, exactly as in the retry path.
     """
     if report is None and not gate_output:
         # A dry run has not compiled the seed, so there is no divergence to report yet; show
@@ -646,8 +717,9 @@ def repair_prompt(entry: dict, bundle_text: str, source: str, report: dict | Non
                             diff_count=report.get("diff_count"),
                             diff_words=report.get("diff_words") or [], candidate=source,
                             compiled_body=report.get("cand_len"),
-                            expected_body=report.get("ref_len"))
-    return build_prompt(entry, bundle_text, feedback, repair_pass=True)
+                            expected_body=report.get("ref_len"),
+                            disasm=report.get("disasm"))
+    return build_prompt(entry, bundle_text, feedback, repair_pass=True, aligned=aligned)
 
 
 def bundle_argv(layout: Layout, entry: dict, body: int) -> list[str]:
@@ -787,11 +859,14 @@ def select_next(entries: list[dict], layout: Layout, *, skip_existing: bool,
                 bank_max_len_delta: int | None = None,
                 bank_max_divergences: int | None = None,
                 tier_key=None, max_tier: int | None = None,
-                matchable=None) -> dict | None:
+                matchable=None, only: set[str] | None = None) -> dict | None:
     """The next pending function not already handled this run.
 
     ``key`` is the optional difficulty ordering (``complexity.make_key``); ``None`` keeps the
     ledger's own ``(module, addr)`` order. Both stay deterministic, so a resume is unaffected.
+
+    ``only`` (``--entries-file``) restricts the queue to the named addresses — a benchmark
+    slice — accepting either the bare ``addr`` or ``module/addr`` form.
 
     ``skip_attempted`` drops entries that already drew that many attempts across *previous*
     runs (``attempted`` is the per-entry count from the log), so a run advances through the
@@ -809,6 +884,9 @@ def select_next(entries: list[dict], layout: Layout, *, skip_existing: bool,
     difficulty ranking, not a verdict.
     """
     queue = worklist.select(entries, kind="function", verify="none", key=key)
+    if only is not None:
+        queue = [e for e in queue
+                 if e["addr"] in only or f"{e['module']}/{e['addr']}" in only]
     if max_tier is not None and tier_key is not None:
         queue = [e for e in queue if tier_key(e)[0] <= max_tier]
     if matchable is not None:
@@ -846,6 +924,28 @@ def resolve_entry(entries: list[dict], module: str, addr: str) -> dict:
     return bundle.find_entry(entries, module, addr.lower().removeprefix("0x").zfill(8))
 
 
+def load_addr_file(path: Path) -> set[str]:
+    """The ``--entries-file`` address filter: one ``addr`` or ``module/addr`` per line.
+
+    Addresses are normalized (``0x``/case/zero-padding tolerated) so the file can come from
+    any tool; comments (``#``) and blank lines are ignored. An empty file is an error — a
+    benchmark slice that matches nothing should fail loudly, not select freely.
+    """
+    tokens: set[str] = set()
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "/" in line:
+            module, _, addr = line.partition("/")
+            tokens.add(f"{module}/{addr.lower().removeprefix('0x').zfill(8)}")
+        else:
+            tokens.add(line.lower().removeprefix("0x").zfill(8))
+    if not tokens:
+        raise ValueError(f"{path}: no addresses")
+    return tokens
+
+
 # --- impure steps ---------------------------------------------------------------------
 
 def run_subprocess(argv: list[str]) -> tuple[int, str]:
@@ -861,6 +961,58 @@ def resolve_body(layout: Layout, entry: dict, override: int | None) -> tuple[int
 
 def prompt_fingerprint(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+
+
+def file_sha256(path: Path | None) -> str | None:
+    """The content fingerprint of a config file, or ``None`` when it cannot be read.
+
+    Records carry the toolchain profile's hash (never its path, which varies by checkout)
+    so a benchmark result can be tied to the exact compiler pin that produced it.
+    """
+    if path is None:
+        return None
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+_DECODE_PARAMS = ("temperature", "max_tokens", "seed", "reasoning_effort")
+
+
+def decoding_params(model) -> dict:
+    """The sampling parameters the client will actually send, for the attempt record.
+
+    Only set parameters are recorded (a missing key means "the server/preset default was
+    in force"), so the record reflects the exact decoding configuration of this attempt.
+    """
+    return {name: getattr(model, name, None) for name in _DECODE_PARAMS
+            if getattr(model, name, None) is not None}
+
+
+def completion_fields(model, prompt_tokens, completion_tokens, finish_reason="",
+                      system_fingerprint="") -> dict:
+    """The experiment-fingerprint fields describing *how the model was asked*.
+
+    Shared by a plain attempt and a repair round. ``provider``/``requested_model`` are the
+    configured endpoint and model name; ``model`` on the record itself stays the
+    server-reported name from the completion, so a router that silently served a different
+    revision is visible. ``cost_usd`` appears only when a pricing table is configured and
+    the usage counts are present — absent means "not recorded", never "free".
+    """
+    fields = {
+        "provider": getattr(model, "endpoint", None),
+        "requested_model": getattr(model, "model", None),
+        "decoding": decoding_params(model),
+        "finish_reason": finish_reason or None,
+    }
+    cost = model_client.completion_cost(prompt_tokens, completion_tokens,
+                                        getattr(model, "pricing", None))
+    if cost is not None:
+        fields["cost_usd"] = cost
+    if system_fingerprint:
+        fields["system_fingerprint"] = system_fingerprint
+    return fields
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -948,11 +1100,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rebuild", action="store_true", help="regenerate the bundle (Ghidra)")
     ap.add_argument("--dry-run", action="store_true",
                     help="select, bundle and print the prompt; do not call the model")
+    ap.add_argument("--entries-file", type=Path, default=None, metavar="PATH",
+                    help="restrict auto-selection to these ledger addresses, one per line "
+                         "('addr' or 'module/addr') — e.g. a benchmark slice from "
+                         "`python3 tools/loop/benchmark.py addrs`")
+    ap.add_argument("--experiment", default=None, metavar="NAME",
+                    help="the experiment/variant name, stamped on every attempt record so a "
+                         "run can be attributed and reported; requires an explicit budget")
+    ap.add_argument("--budget-attempts", type=int, default=None, metavar="N",
+                    help="with --experiment: stop the run once N attempts were made "
+                         "(template passes count as attempts but spend no model budget)")
+    ap.add_argument("--budget-tokens", type=int, default=None, metavar="N",
+                    help="with --experiment: stop once N total tokens (prompt+completion"
+                         "+reasoning) were recorded")
+    ap.add_argument("--budget-cost", type=float, default=None, metavar="USD",
+                    help="with --experiment: stop once $X cumulative recorded cost is reached "
+                         "(requires pricing in config/model.json)")
+    ap.add_argument("--aligned-feedback", action="store_true",
+                    help="plan-3.1 variant: render retry/repair feedback as aligned "
+                         "yours-vs-original decoded instructions plus a body-structure "
+                         "comparison (A/B the flag against the legacy hex-only rows)")
     args = ap.parse_args(argv)
 
     if args.entry and args.from_bank:
         print("error: --from-bank selects its own targets; drop --entry", file=sys.stderr)
         return 2
+    if args.experiment and args.budget_attempts is None \
+            and args.budget_tokens is None and args.budget_cost is None:
+        print("error: --experiment requires an explicit budget (--budget-attempts, "
+              "--budget-tokens, or --budget-cost)", file=sys.stderr)
+        return 2
+    only: set[str] | None = None
+    if args.entries_file is not None:
+        try:
+            only = load_addr_file(args.entries_file)
+        except (OSError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
 
     layout = Layout(ledger=args.ledger, inventory=args.inventory, nso=args.nso,
                     context=args.context, src_root=args.src_root, work=args.work,
@@ -1011,7 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
                               bank_max_len_delta=args.bank_max_len_delta,
                               bank_max_divergences=args.bank_max_divergences,
                               tier_key=tier_key, max_tier=args.max_tier,
-                              matchable=matchable)
+                              matchable=matchable, only=only)
             if nxt is None:
                 break
             done.add(entry_key(nxt))
@@ -1050,6 +1234,19 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, json.JSONDecodeError) as e:
             print(f"error: bad model config: {e}", file=sys.stderr)
             return 2
+        if args.budget_cost is not None and getattr(model, "pricing", None) is None:
+            print("error: --budget-cost requires pricing in config/model.json "
+                  "({\"input_per_mtok\": …, \"output_per_mtok\": …})", file=sys.stderr)
+            return 2
+
+    if args.experiment:
+        identity = {"provider": getattr(model, "endpoint", None),
+                    "model": getattr(model, "model", None)}
+        if model is not None:
+            identity["decoding"] = decoding_params(model)
+        print(f"experiment {args.experiment}: {identity} "
+              f"budgets(attempts={args.budget_attempts}, tokens={args.budget_tokens}, "
+              f"cost={args.budget_cost})", file=sys.stderr)
 
     matched = 0
     attempts_run = 0
@@ -1110,14 +1307,21 @@ def build_bundle_text(layout: Layout, entry: dict, args, body: int) -> str:
 
 def ask_model(entry: dict, layout: Layout, args, model, body: int,
               feedback: "Feedback | None" = None):
-    """Bundle, prompt, and call the model. Returns ``(candidate, completion, prompt)``."""
-    prompt = build_prompt(entry, build_bundle_text(layout, entry, args, body), feedback)
+    """Bundle, prompt, and call the model.
+
+    Returns ``(candidate, completion, prompt, bundle_text)`` — the bundle text comes back
+    with the prompt so the attempt record can fingerprint the retrieval output separately
+    from the retry feedback that changes the prompt around it.
+    """
+    bundle_text = build_bundle_text(layout, entry, args, body)
+    prompt = build_prompt(entry, bundle_text, feedback,
+                          aligned=getattr(args, "aligned_feedback", False))
     print(f"    asking {getattr(model, 'model', 'model')} …", file=sys.stderr, flush=True)
     with heartbeat(entry["name"]):
         completion = model.complete(prompt, system=SYSTEM)
     print(f"    reply in {completion.latency_s:.0f}s ({completion.completion_tokens} tok)",
           file=sys.stderr, flush=True)
-    return model_client.strip_fences(completion.text), completion, prompt
+    return model_client.strip_fences(completion.text), completion, prompt, bundle_text
 
 
 def gate_body(raw_body: bytes | None, body: int, partition: int) -> int:
@@ -1274,13 +1478,15 @@ def process(entry: dict, entries: list[dict], layout: Layout, args, model,
             print(candidate)
         else:
             print(f"--- prompt for {name} ({body} B, {extent_source}) ---")
-            print(build_prompt(entry, build_bundle_text(layout, entry, args, body), feedback))
+            print(build_prompt(entry, build_bundle_text(layout, entry, args, body), feedback,
+                               aligned=getattr(args, "aligned_feedback", False)))
         return "dry-run"
 
     # 2. model — only when no template fired.
-    completion = prompt = None
+    completion = prompt = bundle_text = None
     if candidate is None:
-        candidate, completion, prompt = ask_model(entry, layout, args, model, body, feedback)
+        candidate, completion, prompt, bundle_text = ask_model(entry, layout, args, model,
+                                                               body, feedback)
         if not candidate.strip():
             print(f"{name}: empty candidate from the model "
                   f"(finish_reason={completion.finish_reason or '?'}, "
@@ -1306,11 +1512,13 @@ def process(entry: dict, entries: list[dict], layout: Layout, args, model,
 
     # 4. a template that missed falls through to the model, so the path never regresses.
     if outcome != "match" and source == "template":
-        candidate2, completion2, prompt2 = ask_model(entry, layout, args, model, body, feedback)
+        candidate2, completion2, prompt2, bundle2 = ask_model(entry, layout, args, model,
+                                                              body, feedback)
         if candidate2.strip() and asm_violation(candidate2) is None:
             candidate, source = candidate2, "model"
             hit = None                     # the rule missed; this is a model attempt now
             completion, prompt = completion2, prompt2
+            bundle_text = bundle2
             outcome, report, rc, gate_out = write_and_gate(entry, layout, assert_body, draft,
                                                             candidate)
 
@@ -1318,14 +1526,24 @@ def process(entry: dict, entries: list[dict], layout: Layout, args, model,
     record = {
         "module": module, "addr": addr, "name": name, "body": body,
         "extent_source": extent_source, "outcome": outcome, "gate_rc": rc, "source": source,
+        "kind": "retry" if feedback is not None else "plain",
+        "experiment": getattr(args, "experiment", None),
         "model": completion.model if completion else "template",
         "prompt_tokens": completion.prompt_tokens if completion else None,
         "completion_tokens": completion.completion_tokens if completion else None,
         "reasoning_tokens": completion.reasoning_tokens if completion else None,
         "latency_s": completion.latency_s if completion else 0.0,
         "prompt_sha256": prompt_fingerprint(prompt or ""),
+        "bundle_sha256": (prompt_fingerprint(bundle_text)
+                          if bundle_text is not None else None),
+        "toolchain_sha256": file_sha256(layout.toolchain),
         "gate_output": gate_out.strip()[-4000:],
     }
+    if completion is not None:
+        record.update(completion_fields(model, completion.prompt_tokens,
+                                        completion.completion_tokens,
+                                        completion.finish_reason,
+                                        completion.system_fingerprint))
     if feedback is not None:
         record["feedback_used"] = True
     if hit is not None:
@@ -1335,6 +1553,9 @@ def process(entry: dict, entries: list[dict], layout: Layout, args, model,
         record["diff_count"] = report["diff_count"]
         record["diff_words"] = report.get("diff_words", [])
         record["gate"] = report.get("gate")
+        record["gate_version"] = report.get("gate_version")
+        if report.get("disasm"):
+            record["disasm"] = report["disasm"]
     stored = attempts.append(attempt_store(layout), record, candidate_text=candidate)
 
     # 6. bank a near miss (strictly-improving), and keep src/ matched-only.
@@ -1434,20 +1655,30 @@ def process_repair(entry: dict, entries: list[dict], layout: Layout, args, model
         record = {
             "module": module, "addr": addr, "name": name, "body": body,
             "extent_source": extent_source, "outcome": outcome, "gate_rc": rc,
-            "source": "repair", "repair_seed": seed_id,
+            "source": "repair", "kind": "repair", "repair_seed": seed_id,
+            "experiment": getattr(args, "experiment", None),
             "model": meta.get("model", "seed"),
             "prompt_tokens": meta.get("prompt_tokens"),
             "completion_tokens": meta.get("completion_tokens"),
             "reasoning_tokens": meta.get("reasoning_tokens"),
             "latency_s": meta.get("latency_s", 0.0),
             "prompt_sha256": prompt_fingerprint(meta.get("prompt", "")),
+            "bundle_sha256": prompt_fingerprint(bundle_text),
+            "toolchain_sha256": file_sha256(layout.toolchain),
             "gate_output": gate_out.strip()[-4000:],
         }
+        record.update(completion_fields(model, meta.get("prompt_tokens"),
+                                        meta.get("completion_tokens"),
+                                        meta.get("finish_reason") or "",
+                                        meta.get("system_fingerprint") or ""))
         if report is not None:
             record["gate_status"] = report["status"]
             record["diff_count"] = report["diff_count"]
             record["diff_words"] = report.get("diff_words", [])
             record["gate"] = report.get("gate")
+            record["gate_version"] = report.get("gate_version")
+            if report.get("disasm"):
+                record["disasm"] = report["disasm"]
         stored = attempts.append(attempt_store(layout), record, candidate_text=source)
         if report is not None and outcome != "match":
             try:
@@ -1470,14 +1701,19 @@ def process_repair(entry: dict, entries: list[dict], layout: Layout, args, model
         meta.update(model=completion.model, prompt_tokens=completion.prompt_tokens,
                     completion_tokens=completion.completion_tokens,
                     reasoning_tokens=completion.reasoning_tokens,
-                    latency_s=completion.latency_s, prompt=prompt)
+                    latency_s=completion.latency_s, prompt=prompt,
+                    finish_reason=completion.finish_reason or None,
+                    system_fingerprint=completion.system_fingerprint or None)
         return model_client.strip_fences(completion.text)
 
     try:
         result = repair.repair(
             seed_source, gate=gate, ask=ask,
             prompt_for=lambda source, report, out: repair_prompt(entry, bundle_text, source,
-                                                                 report, out),
+                                                                 report, out,
+                                                                 aligned=getattr(
+                                                                     args, "aligned_feedback",
+                                                                     False)),
             rounds=getattr(args, "repair_rounds", 4),
             log=lambda msg: print(msg, file=sys.stderr))
     except BaseException:
@@ -1514,6 +1750,12 @@ def attempt_entry(entry: dict, entries: list[dict], layout: Layout, args, model,
     counted against its own, usually smaller budget (``--compile-attempts``): once this many
     attempts were rejected by clang, the entry is abandoned instead of burning every match
     attempt on code that never gets as far as the byte comparison.
+
+    The experiment budgets (``--budget-*``, which ``--experiment`` requires) stop the loop once
+    the recorded usage crosses them: attempts count every loop iteration (a template pass is an
+    attempt but spends no tokens), tokens/cost accumulate from the fresh attempt record's usage
+    fields, so only what the log can prove is charged. A single attempt may overshoot the
+    threshold; the budget is a run-level stop, not a pre-charge.
     """
     outcome = "error"
     used = 0
@@ -1524,7 +1766,24 @@ def attempt_entry(entry: dict, entries: list[dict], layout: Layout, args, model,
     compile_budget = max(0, getattr(args, "compile_attempts", 2))
     compile_failures = 0
     last_id = None
+    budget_attempts = getattr(args, "budget_attempts", None)
+    budget_tokens = getattr(args, "budget_tokens", None)
+    budget_cost = getattr(args, "budget_cost", None)
+    used_tokens = 0
+    used_cost = 0.0
     for _ in range(max(1, args.attempts)):
+        if budget_attempts is not None and used >= budget_attempts:
+            print(f"    stop: attempt budget exhausted ({used}/{budget_attempts})",
+                  file=sys.stderr)
+            break
+        if budget_tokens is not None and used_tokens >= budget_tokens:
+            print(f"    stop: token budget exhausted ({used_tokens}/{budget_tokens})",
+                  file=sys.stderr)
+            break
+        if budget_cost is not None and used_cost >= budget_cost:
+            print(f"    stop: cost budget exhausted (${used_cost:.4f}/${budget_cost:.4f})",
+                  file=sys.stderr)
+            break
         try:
             outcome = one(entry, entries, layout, args, model, raw_text, feedback)
         except (attempts.AttemptError, bundle.BundleError, model_client.ModelError,
@@ -1549,6 +1808,10 @@ def attempt_entry(entry: dict, entries: list[dict], layout: Layout, args, model,
         # A compile failure is ``error`` with a gate exit of 3; it draws on its own budget.
         if record is not None and record.get("id") != last_id:
             last_id = record.get("id")
+            used_tokens += (int(record.get("prompt_tokens") or 0)
+                            + int(record.get("completion_tokens") or 0)
+                            + int(record.get("reasoning_tokens") or 0))
+            used_cost += float(record.get("cost_usd") or 0.0)
             if record.get("outcome") == "error" and record.get("gate_rc") == 3:
                 compile_failures += 1
                 if compile_failures >= compile_budget:
